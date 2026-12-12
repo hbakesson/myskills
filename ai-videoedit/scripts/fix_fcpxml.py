@@ -2,7 +2,8 @@
 """Post-process the FCPXML written by fcpxml `generate import_edl_json`.
 
 usage: fix_fcpxml.py <timeline.fcpxml> <work>/manifest.json
-                     [--dissolve "NAME:FRAMES" ...] [--keep-format]
+                     [--dissolve "NAME:FRAMES" ...] [--fade-in FRAMES]
+                     [--fade-out FRAMES] [--keep-format]
 
 Fixes, in place:
   1. Asset durations. import_edl_json writes each asset's duration as the last
@@ -21,6 +22,11 @@ Fixes, in place:
      dissolve consumes FRAMES of the OUTGOING clip's media after its out-point.
      So that much clean footage must exist after the previous shot's out-point.
      Durations are whole frames (12/25s, never 1/2s = 12.5 frames).
+  5. Fade from / to black (optional). --fade-in 25 puts Final Cut's
+     "Dissolves > Fade To Color" transition (colour black, its default) at the
+     very start of the spine, so the film fades up from black; --fade-out 38
+     puts one after the last clip, so it fades to black. They overlap the first
+     and last clip themselves, so no extra media is needed.
 
 Prints the sequence duration in seconds (use it to size a music bed, etc.).
 Run validate_timeline afterwards.
@@ -31,6 +37,7 @@ import sys
 from fractions import Fraction as F
 
 DISSOLVE_UID = "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265"
+FADE_COLOR_UID = "FxPlug:F779C565-486D-4633-8035-0374B4DB8F5C"   # Dissolves > Fade To Color
 
 
 def fmt(x):
@@ -49,6 +56,8 @@ def main():
         if a == "--dissolve":
             name, n = sys.argv[i + 1].rsplit(":", 1)
             dissolves[name] = int(n)
+    fade_in = int(sys.argv[sys.argv.index("--fade-in") + 1]) if "--fade-in" in sys.argv else 0
+    fade_out = int(sys.argv[sys.argv.index("--fade-out") + 1]) if "--fade-out" in sys.argv else 0
     s = open(path, encoding="utf-8").read()
 
     # 1. real asset durations (whole frames, rounded down)
@@ -105,12 +114,31 @@ def main():
         missing = set(dissolves) - done
         if missing:
             print("WARN no spine clip named: " + ", ".join(sorted(missing)), file=sys.stderr)
+
+    # 5. fade from / to black with Fade To Color
+    if fade_in or fade_out:
+        if 'name="Fade To Color"' not in s[:spine.start()]:
+            s = s.replace("</resources>", f'    <effect id="r_fadecolor" name="Fade To Color" uid="{FADE_COLOR_UID}"/>\n'
+                                          "    </resources>", 1)
+            spine = re.search(r"<spine>.*</spine>", s, re.S)
+        ind = re.search(r"(?m)^([ \t]*)<asset-clip ", body).group(1)
+
+        def fade(off, n):
+            return (f'{ind}<transition name="Fade To Color" offset="{fmt(off)}" duration="{fmt(n * frame)}">\n'
+                    f'{ind}    <filter-video ref="r_fadecolor" name="Fade To Color"/>\n{ind}</transition>\n')
+        seq_end = F(re.search(r'<sequence [^>]*duration="([^"]+)"', s).group(1).rstrip("s"))
+        if fade_in:
+            body = re.sub(r"(?m)^([ \t]*)(?=<(asset-clip|transition) )", lambda m: fade(0, fade_in) + m.group(1), body, count=1)
+        if fade_out:
+            body = re.sub(r"\n([ \t]*)</spine>", lambda m: "\n" + fade(seq_end - fade_out * frame, fade_out).rstrip("\n")
+                          + "\n" + m.group(1) + "</spine>", body, count=1)
     s = s[:spine.start()] + body + s[spine.end():]
 
     open(path, "w", encoding="utf-8").write(s)
     seq = re.search(r'<sequence [^>]*duration="([^"]+)"', s).group(1)
     names = re.findall(r'<asset-clip [^>]*name="([^"]+)"', body)
     print(f"ok: {len(names)} spine clips, {len(dissolves)} dissolves requested, "
+          f"fade in {fade_in}f / out {fade_out}f, "
           f"sequence {float(F(seq.rstrip('s'))):.2f}s")
     print("spine:", ", ".join(names))
 
